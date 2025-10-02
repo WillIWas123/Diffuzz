@@ -1,7 +1,8 @@
 from httpdiff import Baseline, Response
 from httpinsert.location import Location
 
-from threading import Thread, BoundedSemaphore, Lock
+import queue
+from threading import Thread, Lock
 import random
 import time
 import string
@@ -11,28 +12,27 @@ import sys
 from urllib.parse import urlunparse, quote,urlparse,unquote
 
 class Sniper:
-    def __init__(self, options, custom_blob=None):
-        self.custom_blob = custom_blob
-        self.stop=False
-        self.options=options
-        self.baselines={}
-        self.job_lock = BoundedSemaphore(self.options.args.threads)
+    def __init__(self, options):
+        self.stop = False
+        self.options = options
+        self.baselines = {}
         self.calibration_lock = Lock()
         self.calibrating = {}
+        self.queue = queue.Queue()
 
 
     def calibrate_baseline(self,insertion_point):
         if self.stop is True:
             return None
-        baseline = self.baselines.get(insertion_point, Baseline(custom_blob=self.custom_blob))
+        baseline = self.baselines.get(insertion_point, Baseline())
         baseline.verbose = self.options.args.verbose
         baseline.analyze_all = not self.options.args.no_analyze_all
-        self.options.logger.verbose(f"Calibration baseline for {insertion_point}")
+        self.options.logger.verbose(f"Calibrating baseline for {insertion_point}")
 
         sleep_time = self.options.args.calibration_sleep/1000 or self.options.args.sleep/1000
-        payload= ''.join(random.choices(string.ascii_uppercase + string.digits, k=random.randint(10,20))) # Generating in case num_calibrations is 0
+        payload= ''.join(random.choices(string.ascii_uppercase + string.digits, k=random.randint(3,50))) # Generating in case num_calibrations is 0
         for i in range(self.options.args.num_calibrations):
-            payload= ''.join(random.choices(string.ascii_uppercase + string.digits, k=random.randint(10,20)))
+            payload= ''.join(random.choices(string.ascii_uppercase + string.digits, k=random.randint(3,50)))
             time.sleep(sleep_time)
             resp,response_time,error,_= self.send(insertion_point,payload)
             if error and self.options.args.ignore_errors is False:
@@ -66,7 +66,7 @@ class Sniper:
 
 
     def check_payload(self,payload1,insertion_point,url_encoded, checks=0):
-        payload2 = ''.join(random.choices(string.ascii_uppercase + string.digits, k=random.randint(10,20)))
+        payload2 = ''.join(random.choices(string.ascii_uppercase + string.digits, k=random.randint(3,50)))
 
         if self.baselines.get(insertion_point) is None:
             self.calibration_lock.acquire()
@@ -75,7 +75,6 @@ class Sniper:
             self.calibration_lock.release()
         baseline = self.baselines[insertion_point]
         if self.stop is True:
-            self.job_lock.release()
             return
 
         resp,response_time,error,insertion1= self.send(insertion_point,payload1)
@@ -83,12 +82,10 @@ class Sniper:
         diffs = list(baseline.find_diffs(resp,response_time,error))
 
         if not diffs:
-            self.job_lock.release()
             return
         resp2,response_time2,error2,_= self.send(insertion_point,payload2)
 
         if self.stop is True:
-            self.job_lock.release()
             return
         diffs2 = list(self.baselines[insertion_point].find_diffs(resp2,response_time2,error2))
         sections_diffs2_len = {}
@@ -124,27 +121,44 @@ class Sniper:
             self.options.logger.info(f"Found diff\nInsertion point: {insertion_point}\nPayload: {payload1}\nDiffs: {diffs_sections}\n")
         else:
             return self.check_payload(payload1,insertion_point,url_encoded, checks=checks+1)
-        self.job_lock.release()
+
+    def worker(self):
+        while True:
+            args = self.queue.get()
+            if args is None:
+                break
+            try:
+                self.check_payload(*args)
+            except Exception:
+                pass
+            finally:
+                self.queue.task_done()
 
 
     def scan(self, insertion_points):
+        jobs = []
+        for _ in range(self.options.args.threads):
+            job = Thread(target=self.worker,daemon=True)
+            job.start()
+            jobs.append(job)
         with open(self.options.args.wordlist, "r") as f:
             wordlist = f.read().splitlines()
 
-        jobs=[]
         for insertion_point in insertion_points:
+            if self.stop is True:
+                break
             for payload in wordlist:
                 url_encoded=False
                 if payload.startswith("URLENCODED:"):
                     payload = payload.split("URLENCODED:")[1]
                     payload = unquote(payload) # URL decoding
                     url_encoded=True
-                self.job_lock.acquire()
                 if self.stop is True:
-                    return
-                job = Thread(target=self.check_payload,args=(payload,insertion_point,url_encoded))
-                jobs.append(job)
-                job.start()
+                    break
+                self.queue.put((payload,insertion_point,url_encoded))
+
+        for _ in range(self.options.args.threads):
+            self.queue.put(None)
 
         for job in jobs:
             job.join()

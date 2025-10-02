@@ -1,7 +1,8 @@
 from httpdiff import Baseline, Response
 from httpinsert.location import Location
 
-from threading import Thread, BoundedSemaphore, Lock
+import queue
+from threading import Thread, Lock
 import random
 import time
 import string
@@ -13,26 +14,25 @@ from urllib.parse import urlunparse, quote,urlparse, unquote
 from itertools import permutations
 
 class ClusterBomb: 
-    def __init__(self, options, custom_blob=None):
-        self.custom_blob=custom_blob
+    def __init__(self, options):
         self.stop=False
         self.options=options
         self.baseline = None
-        self.job_lock = BoundedSemaphore(self.options.args.threads)
         self.calibration_lock = Lock()
         self.calibrating = False
+        self.queue = queue.Queue()
 
 
     def calibrate_baseline(self,insertion_points):
-        baseline = self.baseline or  Baseline(custom_blob=self.custom_blob)
+        baseline = self.baseline or  Baseline()
         baseline.verbose = self.options.args.verbose
         baseline.analyze_all = not self.options.args.no_analyze_all
-        self.options.logger.verbose("Calibration baseline")
+        self.options.logger.verbose("Calibrating baseline")
 
         sleep_time = self.options.args.calibration_sleep/1000 or self.options.args.sleep/1000
-        payloads = [''.join(random.choices(string.ascii_uppercase + string.digits, k=random.randint(10,20))) for _ in range(len(insertion_points))] # Generating in case num_calibrations is 0
+        payloads = [''.join(random.choices(string.ascii_uppercase + string.digits, k=random.randint(3,50))) for _ in range(len(insertion_points))] # Generating in case num_calibrations is 0
         for i in range(self.options.args.num_calibrations):
-            payloads = [''.join(random.choices(string.ascii_uppercase + string.digits, k=random.randint(10,20))) for _ in range(len(insertion_points))]
+            payloads = [''.join(random.choices(string.ascii_uppercase + string.digits, k=random.randint(3,50))) for _ in range(len(insertion_points))]
             time.sleep(sleep_time)
             resp,response_time,error,_= self.send(insertion_points,payloads)
             if error and self.options.args.ignore_errors is False:
@@ -77,7 +77,7 @@ class ClusterBomb:
 
 
     def check_payload(self,payloads,insertion_points,url_encoded,checks=0):
-        payloads2 = [''.join(random.choices(string.ascii_uppercase + string.digits, k=random.randint(10,20))) for _ in range(len(payloads))]
+        payloads2 = [''.join(random.choices(string.ascii_uppercase + string.digits, k=random.randint(3,50))) for _ in range(len(payloads))]
 
         if self.baseline is None:
             self.calibration_lock.acquire()
@@ -86,7 +86,6 @@ class ClusterBomb:
             self.calibration_lock.release()
         baseline = self.baseline
         if self.stop is True:
-            self.job_lock.release()
             return
 
         resp,response_time,error,insertion_payloads = self.send(insertion_points,payloads)
@@ -94,12 +93,10 @@ class ClusterBomb:
         diffs = list(baseline.find_diffs(resp,response_time,error))
 
         if not diffs:
-            self.job_lock.release()
             return
         resp2,response_time2,error2,_= self.send(insertion_points,payloads2)
 
         if self.stop is True:
-            self.job_lock.release()
             return
 
         diffs2 = list(self.baseline.find_diffs(resp2,response_time2,error2))
@@ -141,14 +138,31 @@ class ClusterBomb:
 
         else:
             return self.check_payload(payloads,insertion_points,url_encoded,checks=checks+1)
-        self.job_lock.release()
+
+    def worker(self):
+        while True:
+            args = self.queue.get()
+            if args is None:
+                break
+            try:
+                self.check_payload(*args)
+            except Exception:
+                pass
+            finally:
+                self.queue.task_done()
 
 
     def scan(self, insertion_points):
+        jobs = []
+
+        for _ in range(self.options.args.threads):
+            job = Thread(target=self.worker,daemon=True)
+            job.start()
+            jobs.append(job)
+
         with open(self.options.args.wordlist, "r") as f:
             wordlist = f.read().splitlines()
 
-        jobs=[]
         for word in wordlist:
             url_encoded=False
             if word.startswith("URLENCODED:"):
@@ -159,12 +173,12 @@ class ClusterBomb:
             if len(insertion_points) != len(payloads):
                 self.options.logger.critical(f"len(insertion points) != len(payloads) ({len(insertion_points)} != {len(payloads)})")
                 break
-            self.job_lock.acquire()
             if self.stop is True:
-                return
-            job = Thread(target=self.check_payload,args=(payloads,insertion_points,url_encoded))
-            jobs.append(job)
-            job.start()
+                break
+            self.queue.put((payloads,insertion_points,url_encoded))
+
+        for _ in range(self.options.args.threads):
+            self.queue.put(None)
 
         for job in jobs:
             job.join()
