@@ -1,4 +1,5 @@
 from httpdiff import Baseline, Response
+from diffuzz.output import build_result, response_fields
 from httpinsert.location import Location
 
 import queue
@@ -84,13 +85,12 @@ class DualPitchFork:
         if self.stop is True:
             return
 
-        payloads1 = []
-        payloads2 = []
-        for c, i in enumerate(payloads):
-            if c % 2 == 0:
-                payloads1.append(i)
-            else:
-                payloads2.append(i)
+        # payloads holds set 1 followed by set 2, each with one payload per
+        # insertion point: [set1_ip1, set1_ip2, ..., set2_ip1, set2_ip2, ...].
+        # Split down the middle: the first half is set 1, the second half set 2.
+        half = len(payloads) // 2
+        payloads1 = payloads[:half]
+        payloads2 = payloads[half:]
         resp,response_time,error,insertion_payloads = self.send(insertion_points,payloads1)
 
         diffs = list(baseline.find_diffs(resp,response_time,error))
@@ -141,21 +141,27 @@ class DualPitchFork:
                     sections_diffs_len[i["section"]] = [0,0]
                 sections_diffs_len[i["section"]][1] += len(i["diffs"])
 
-            payloads1_out = ""
-            for c,i in enumerate(insertion_payloads):
-                if url_encoded is True:
-                    i="URLENCODED:"+quote(i)
-                payloads1_out+=f"Payload{c+1}: {i}\n"
-
-            payloads2_out = ""
-            for c,i in enumerate(insertion_payloads2):
-                if url_encoded is True:
-                    i="URLENCODED:"+quote(i)
-                payloads2_out+=f"Payload{c+1}: {i}\n"
-
+            def _enc(seq):
+                out = []
+                for i in seq:
+                    if url_encoded is True:
+                        i = "URLENCODED:"+quote(i)
+                    out.append(i)
+                return out
+            payloads1_list = _enc(insertion_payloads)
+            payloads2_list = _enc(insertion_payloads2)
 
             self.options.logger.debug(f"Diffs:\n{str(diffs)}\nDiffs2:\n{str(diffs2)}\n")
-            self.options.logger.info(f"Found diff\nPayload set 1:\n{payloads1_out}\nPayload set 2:\n{payloads2_out}diffs: {sections_diffs_len}\n")
+            result = build_result(
+                self.options, "DualPitchFork", insertion_points, payloads1_list,
+                resp, response_time, error,
+                changes=sections_diffs_len, changed_sections=list(sections_diffs_len.keys()),
+                dual=True,
+                responses=[response_fields(resp, response_time, error),
+                           response_fields(resp2, response_time2, error2)],
+                extra={"payloads2": payloads2_list},
+            )
+            self.options.reporter.report(result)
 
         else:
             return self.check_payload(payloads,insertion_points,url_encoded,checks=checks+1)
@@ -190,10 +196,16 @@ class DualPitchFork:
                 word = word.split("URLENCODED:")[1]
                 word = unquote(word) # URL decoding
                 url_encoded=True
-                                          # ip = insertion point, p = payload
-            payloads = word.split("§§§§") # Expecting ip1p1§§§§ip2p1§§§§ip1p2§§§§ip2p2
+            # Each line holds two payload sets separated by §§§§, set 1 first then
+            # set 2, with one payload per insertion point in each set:
+            #   set1_ip1 §§§§ set1_ip2 §§§§ ... §§§§ set2_ip1 §§§§ set2_ip2 §§§§ ...
+            # For 2 insertion points that is: set1_ip1§§§§set1_ip2§§§§set2_ip1§§§§set2_ip2
+            payloads = word.split("§§§§")
             if len(insertion_points)*2 != len(payloads):
-                self.options.logger.critical(f"len(insertion points) * 2 != len(payloads) ({len(insertion_points)*2} != {len(payloads)})")
+                self.options.logger.critical(
+                    f"DualPitchFork expects 2 payloads per insertion point "
+                    f"(set 1 then set 2): need {len(insertion_points)*2}, got {len(payloads)}"
+                )
                 break
 
             if self.stop is True:

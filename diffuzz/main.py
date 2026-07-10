@@ -39,7 +39,15 @@ def main():
         fuzzer = DualBatteringRam(options)
     else:
         raise NotImplementedError(f"Scan type '{options.args.scan_type}' is not implemented")
+
+    options.logger.info(
+        f"Starting {options.args.scan_type} scan: "
+        f"{len(insertion_points)} insertion point(s), {options.args.threads} threads, "
+        f"output={options.args.output_format}"
+    )
     fuzzer.scan(insertion_points)
+    options.reporter.summary()
+    options.reporter.close()
 
 
 if __name__ == "__main__":

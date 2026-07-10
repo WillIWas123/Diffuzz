@@ -4,8 +4,8 @@ A fuzzer finding vulnerabilities based on response diffing
 
 - [Disclaimers](https://github.com/WillIWas123/Diffuzz#disclaimers)
 - [Requirements](https://github.com/WillIWas123/Diffuzz#requirements)
-- [Usage](https://github.com/WillIWas123/Diffuzz#usage)
 - [Why](https://github.com/WillIWas123/Diffuzz#usecases)
+- [Usage](https://github.com/WillIWas123/Diffuzz#usage)
 - [Help](https://github.com/WillIWas123/Diffuzz#example-usage)
 
 ## Disclaimers
@@ -28,20 +28,47 @@ Most (not all) fuzzing tools rely on hardcoded values or regexes for differentia
 
 ```
 $ diffuzz -u https://example.site/endpoint?param=value -w wordlists/sqli.txt
-[INFO] Found diff
-Insertion point: <InsertionPoint location=Query location_key=query key=param value=value>
-Payload1: dwzajSOliSlhKyVELLvyRVL' or '3680'='3680' or '3680'='1675
-Payload2: gHjaKhZVperxCVRRXIpSsiDDv' or '7934'='5698' or '7934'='5698
-diffs: {'body': [25, 0]}
+[INFO] Starting DualSniper scan: 1 insertion point(s), 10 threads, output=pretty
+  [200] [Query/param] 'value' "value' or '1'='1"
+        changed (p1/p2): body=0/25
+[INFO] Scan complete: 1 finding(s) in 2.3s
 ```
+
+Findings print to stdout; the `[INFO]` lines are logs and print to stderr, so the two never mix.
+
+
+## Wordlist formats
+
+Most scan types read one payload per line. The multi-payload attacks split each
+line on the `§§§§` separator:
+
+- **Sniper / BatteringRam** — one payload per line.
+- **PitchFork / ClusterBomb** — one payload *per insertion point* per line, separated by `§§§§`. With two insertion points: `payload_ip1§§§§payload_ip2`.
+- **DualSniper / DualBatteringRam** — two payloads to compare per line: `payload1§§§§payload2`.
+- **DualPitchFork** — two payload sets to compare, set 1 first then set 2, each with one payload per insertion point, all separated by `§§§§`:
+
+  ```
+  set1_ip1 §§§§ set1_ip2 §§§§ set2_ip1 §§§§ set2_ip2
+  ```
+
+  For example, with insertion points on `q` and `y`, comparing a benign set against an injection set:
+
+  ```
+  benign§§§§zzz§§§§' OR 1=1--§§§§zzz
+  ```
+
+Prefix a line with `URLENCODED:` to have its payloads URL-decoded before use (and reported back URL-encoded).
 
 ## Help
 
 ```
-usage: diffuzz [-h] (--url URL | --request REQUEST) --wordlist WORDLIST [--method METHOD] [--header HEADER [HEADER ...]] [--body BODY] [--https] [--proxy PROXY] [--threads THREADS]
-               [--allow-redirects] [--verify] [--disable-encoding] [--verbose] [--debug] [--scan-query] [--scan-path] [--scan-headers] [--scan-body] [--scan-type SCAN_TYPE]
-               [--sleep SLEEP] [--calibration-sleep CALIBRATION_SLEEP] [--timeout TIMEOUT] [--ignore-errors] [--no-analyze-all] [--num-calibrations NUM_CALIBRATIONS]
-               [--num-verifications NUM_VERIFICATIONS]
+usage: diffuzz [-h] (--url URL | --request REQUEST) --wordlist WORDLIST [--method METHOD]
+               [--header HEADER [HEADER ...]] [--body BODY] [--https] [--proxy PROXY] [--threads THREADS]
+               [--allow-redirects] [--verify] [--disable-encoding] [--output-format {pretty,json,payloads}] [--json]
+               [--payloads-only] [--output OUTPUT] [--no-color] [--verbose] [--debug] [--quiet] [--scan-query]
+               [--scan-path] [--scan-headers] [--scan-body] [--scan-type SCAN_TYPE] [--sleep SLEEP]
+               [--calibration-sleep CALIBRATION_SLEEP] [--timeout TIMEOUT] [--ignore-errors] [--no-analyze-all]
+               [--num-calibrations NUM_CALIBRATIONS] [--num-verifications NUM_VERIFICATIONS]
 
 An awesome web fuzzer
 
@@ -67,9 +94,20 @@ request:
   --verify              Verify SSL certificates
   --disable-encoding    Disable default encoding of payloads
 
+output:
+  --output-format {pretty,json,payloads}, -of {pretty,json,payloads}
+                        How to print findings: 'pretty' (human readable, default), 'json' (one JSON object per line
+                        with full detail), 'payloads' (just the triggering payload(s), one finding per line)
+  --json, -j            Shortcut for --output-format json
+  --payloads-only, -po  Shortcut for --output-format payloads (minimal: just the payloads)
+  --output OUTPUT, -o OUTPUT
+                        Write findings to a file instead of stdout (logs still go to stderr)
+  --no-color            Disable colored output (color is auto-disabled when piping)
+
 verbosisty:
   --verbose, -v
   --debug, -d
+  --quiet, -q           Suppress calibration/progress logs on stderr (only errors + findings)
 
 scan:
   --scan-query
@@ -77,7 +115,8 @@ scan:
   --scan-headers
   --scan-body
   --scan-type SCAN_TYPE
-                        Specify which type of scan to perform (Sniper, DualSniper, PitchFork, DualPitchFork, ClusterBomb, DualClusterBomb, BatteringRam, DualBatterinRam)
+                        Specify which type of scan to perform (Sniper, DualSniper, PitchFork, DualPitchFork,
+                        ClusterBomb, DualClusterBomb, BatteringRam, DualBatterinRam)
   --sleep SLEEP, -s SLEEP
                         Determines how long (ms) the scanner should sleep between each request during scan
   --calibration-sleep CALIBRATION_SLEEP, -cs CALIBRATION_SLEEP
