@@ -92,6 +92,7 @@ class Options:
         request_parser.add_argument("--header", nargs="+", action=ParseHeaders, default={})
         request_parser.add_argument("--body", "-b", default="", help="Specify content to be in the body of the request")
         request_parser.add_argument("--https", "--tls", action="store_true", default=False)
+        request_parser.add_argument("--sni", default=None, help="Override the TLS SNI value (may contain FUZZ to fuzz the SNI)")
         request_parser.add_argument("--proxy", "-p")
         request_parser.add_argument("--threads", "-t", default=10, type=int)
         request_parser.add_argument(
@@ -230,6 +231,8 @@ class Options:
                 query = "?"+"?".join(self.args.url.split("?")[1:])
             url = f"{scheme}://{host}{path}{query}"
             self.req = manual_request(scheme,self.args.method,host,url,"HTTP/1.1",self.args.header,self.args.body.encode())
+        if self.args.sni is not None:
+            self.req.sni = self.args.sni
         self.req.sessions=[]
         for i in range(self.args.threads):
             session = requests.Session()
