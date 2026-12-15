@@ -1,133 +1,168 @@
 # Diffuzz
 
-A fuzzer finding vulnerabilities based on response diffing
+A web fuzzer that uses response diffing to find vulnerabilities. Instead of relying on hardcoded values or regex patterns, Diffuzz uses [HTTPDiff](https://github.com/WillIWas123/HTTPDiff) to detect any deviation in behaviour — status, reason phrase, headers, body, redirects, errors or latency — catching issues that simpler tools and even manual testing miss.
 
-- [Disclaimers](https://github.com/WillIWas123/Diffuzz#disclaimers)
-- [Requirements](https://github.com/WillIWas123/Diffuzz#requirements)
-- [Why](https://github.com/WillIWas123/Diffuzz#usecases)
-- [Usage](https://github.com/WillIWas123/Diffuzz#usage)
-- [Help](https://github.com/WillIWas123/Diffuzz#example-usage)
+## Install
 
-## Disclaimers
+```
+pip install diffuzz
+```
 
-- This is considered to be a beta release, and may contain bugs and unintentional behavior. Consider yourself warned!
+Or install from source alongside its siblings:
 
-## Requirements
+```
+pip install -e ../HTTPDiff -e ../HTTPInsert -e .
+```
 
-Diffuzz requires [HTTPDiff](https://github.com/WillIWas123/HTTPDiff) and [HTTPInsert](https://github.com/WillIWas123/HTTPInsert) which can be install with `python3 -m pip install httpdiff httpinsert` or `python3 -m pip install -r requirements.txt`.
+Requires Python 3.9+, [HTTPDiff](https://github.com/WillIWas123/HTTPDiff) >=5 and [HTTPInsert](https://github.com/WillIWas123/HTTPInsert) >=5.
 
 ## Why
 
-Why create another fuzzer when so many already exists?
-
-Most (not all) fuzzing tools rely on hardcoded values or regexes for differentiating responses. This is simply not good enough in many cases. This tool is made to minimize false-negatives, and to find vulnerabilities that are easily overlook by utilizing hardcoded values, regexes, and even manual testing. Some tools do provide advanced filtering, which still is not good enough for discovering minor deviations in responses.
-
-[Diffuzz](https://github.com/WillIWas123/Diffuzz) uses [HTTPDiff](https://github.com/WillIWas123/HTTPDiff) to analyze all sections of the responses; the status code, reason, headers, body, response times, errors, etc. This allows the fuzzer to find minor deviations in behavior, which may be a vulnerability or perhaps some noteworthy behavior.
+Most fuzzing tools rely on hardcoded values or regexes for differentiating responses. This misses subtle deviations — a changed header, a slightly different error message, a few extra bytes in the body. Diffuzz calibrates a baseline from random payloads and flags any response that deviates, then confirms findings by re-verifying them and recalibrating when the baseline drifts.
 
 ## Usage
 
 ```
 $ diffuzz -u https://example.site/endpoint?param=value -w wordlists/sqli.txt
 [INFO] Starting DualSniper scan: 1 insertion point(s), 10 threads, output=pretty
-  [200] [Query/param] 'value' "value' or '1'='1"
+  [200] [query/param] 'value' vs "value' or '1'='1"
         changed (p1/p2): body=0/25
 [INFO] Scan complete: 1 finding(s) in 2.3s
 ```
 
-Findings print to stdout; the `[INFO]` lines are logs and print to stderr, so the two never mix.
+Findings print to stdout; logs go to stderr, so piping is clean:
 
+```
+diffuzz ... -of payloads | sort -u
+diffuzz ... -of json     > findings.jsonl
+```
+
+### Choosing what to fuzz
+
+- A `FUZZ` marker anywhere in the request (path, query, headers, body, method, SNI) is used if present — each occurrence is its own insertion point.
+- Otherwise `--scan-query`, `--scan-path`, `--scan-headers`, `--scan-body` select locations. With none given, every default insertion point is used.
+- Structured bodies (JSON, form, XML, multipart) are automatically discovered.
+
+## Scan types
+
+Pick one with `--scan-type` (default `DualSniper`). **Dual** variants compare two payloads against each other; plain variants compare a payload against the baseline.
+
+| Scan type | Points per request | Payloads per line |
+|-----------|--------------------|-------------------|
+| Sniper / DualSniper | one point at a time | 1 (Dual: `p1§§§§p2`) |
+| BatteringRam / DualBatteringRam | all points, same payload | 1 (Dual: `p1§§§§p2`) |
+| PitchFork / DualPitchFork | all points, one each | one per point (Dual: two sets) |
+| ClusterBomb / DualClusterBomb | all points, cartesian product | one per point |
 
 ## Wordlist formats
 
-Most scan types read one payload per line. The multi-payload attacks split each
-line on the `§§§§` separator:
-
 - **Sniper / BatteringRam** — one payload per line.
-- **PitchFork / ClusterBomb** — one payload *per insertion point* per line, separated by `§§§§`. With two insertion points: `payload_ip1§§§§payload_ip2`.
-- **DualSniper / DualBatteringRam** — two payloads to compare per line: `payload1§§§§payload2`.
-- **DualPitchFork** — two payload sets to compare, set 1 first then set 2, each with one payload per insertion point, all separated by `§§§§`:
+- **PitchFork / ClusterBomb** — one payload per insertion point per line, separated by `§§§§`. PitchFork pairs columns line-by-line; ClusterBomb fuzzes the cartesian product.
+- **DualSniper / DualBatteringRam** — two payloads to compare: `payload1§§§§payload2`.
+- **DualPitchFork** — two payload sets flattened: `set1_ip1§§§§set1_ip2§§§§set2_ip1§§§§set2_ip2`.
+- **DualClusterBomb** — a `(p1, p2)` pair per point, flattened: `p1§§§§p2§§§§p1§§§§p2...`
 
-  ```
-  set1_ip1 §§§§ set1_ip2 §§§§ set2_ip1 §§§§ set2_ip2
-  ```
+Prefix a line with `URLENCODED:` to have its payloads URL-decoded before use.
 
-  For example, with insertion points on `q` and `y`, comparing a benign set against an injection set:
+## Timing verification
 
-  ```
-  benign§§§§zzz§§§§' OR 1=1--§§§§zzz
-  ```
+Add `--timing` to replay every job in a serial phase after the main scan finishes:
 
-Prefix a line with `URLENCODED:` to have its payloads URL-decoded before use (and reported back URL-encoded).
+```
+diffuzz -u 'https://example.test/?q=value' -w pairs.txt --timing
+```
+
+Each timing trial sends control/candidate/control, with at least three trials. Every trial must exceed `--timing-threshold` (default 500 ms) in the same direction. `--timing-cooldown` (default 1000 ms) separates trials.
+
+This isolates requests from concurrent scan traffic. The extra pass can be expensive, especially for ClusterBomb. Timing findings indicate repeatable differences, not proof of a particular vulnerability.
 
 ## Help
 
 ```
-usage: diffuzz [-h] (--url URL | --request REQUEST) --wordlist WORDLIST [--method METHOD]
-               [--header HEADER [HEADER ...]] [--body BODY] [--https] [--proxy PROXY] [--threads THREADS]
-               [--allow-redirects] [--verify] [--disable-encoding] [--output-format {pretty,json,payloads}] [--json]
-               [--payloads-only] [--output OUTPUT] [--no-color] [--verbose] [--debug] [--quiet] [--scan-query]
-               [--scan-path] [--scan-headers] [--scan-body] [--scan-type SCAN_TYPE] [--sleep SLEEP]
-               [--calibration-sleep CALIBRATION_SLEEP] [--timeout TIMEOUT] [--ignore-errors] [--no-analyze-all]
-               [--num-calibrations NUM_CALIBRATIONS] [--num-verifications NUM_VERIFICATIONS]
-
-An awesome web fuzzer
+usage: diffuzz [-h] (--url URL | --request REQUEST) [--version]
+               --wordlist WORDLIST [--method METHOD]
+               [--header HEADER [HEADER ...]] [--body BODY]
+               [--https] [--sni SNI] [--proxy PROXY] [--threads THREADS]
+               [--allow-redirects] [--verify] [--disable-encoding]
+               [--preserve-framing]
+               [--output-format {pretty,json,payloads}] [--json]
+               [--payloads-only] [--output OUTPUT] [--no-color]
+               [--verbose] [--debug] [--quiet]
+               [--timing] [--timing-threshold MS] [--timing-cooldown MS]
+               [--scan-query] [--scan-path] [--scan-headers] [--scan-body]
+               [--scan-type SCAN_TYPE]
+               [--sleep SLEEP] [--calibration-sleep CALIBRATION_SLEEP]
+               [--timeout TIMEOUT] [--ignore-errors]
+               [--max-recalibrations MAX_RECALIBRATIONS]
+               [--no-analyze-all]
+               [--num-calibrations NUM_CALIBRATIONS]
+               [--num-verifications NUM_VERIFICATIONS]
+               [--max-baselines MAX_BASELINES]
 
 options:
   -h, --help            show this help message and exit
-  --wordlist WORDLIST, -w WORDLIST
-                        Specify wordlist to use
+  --version             show program's version number and exit
+
+  --wordlist, -w        wordlist of payloads
 
 target:
-  --url URL, -u URL
-  --request REQUEST, --req REQUEST, -r REQUEST
-                        Specify a file containing a raw request for scanning
+  --url, -u             target URL (use FUZZ as the insertion marker)
+  --request, -r         file containing a raw HTTP request
 
 request:
-  --method METHOD, -m METHOD
-  --header HEADER [HEADER ...]
-  --body BODY, -b BODY  Specify content to be in the body of the request
-  --https, --tls
-  --proxy PROXY, -p PROXY
-  --threads THREADS, -t THREADS
-  --allow-redirects, -ar
-                        Specify if requests should follow redirects
-  --verify              Verify SSL certificates
-  --disable-encoding    Disable default encoding of payloads
+  --method, -m          HTTP method override
+  --header              additional headers (repeatable)
+  --body, -b            request body
+  --https, --tls        use HTTPS
+  --sni                 override TLS SNI (may contain FUZZ)
+  --proxy, -p           HTTP proxy
+  --threads, -t         concurrent workers (default 10)
+  --allow-redirects     follow redirects
+  --verify              verify SSL certificates
+  --disable-encoding    disable default URL-encoding of payloads
+  --preserve-framing    preserve explicit Content-Length / Transfer-Encoding
 
 output:
-  --output-format {pretty,json,payloads}, -of {pretty,json,payloads}
-                        How to print findings: 'pretty' (human readable, default), 'json' (one JSON object per line
-                        with full detail), 'payloads' (just the triggering payload(s), one finding per line)
-  --json, -j            Shortcut for --output-format json
-  --payloads-only, -po  Shortcut for --output-format payloads (minimal: just the payloads)
-  --output OUTPUT, -o OUTPUT
-                        Write findings to a file instead of stdout (logs still go to stderr)
-  --no-color            Disable colored output (color is auto-disabled when piping)
+  --output-format, -of  pretty | json | payloads
+  --json, -j            shortcut for --output-format json
+  --payloads-only, -po  shortcut for --output-format payloads
+  --output, -o          write findings to a file
+  --no-color            disable coloured output
 
-verbosisty:
+verbosity:
   --verbose, -v
   --debug, -d
-  --quiet, -q           Suppress calibration/progress logs on stderr (only errors + findings)
+  --quiet, -q           suppress calibration/progress logs
+
+timing:
+  --timing              replay all jobs in an isolated serial timing phase
+  --timing-threshold    minimum repeatable timing difference in ms (default 500)
+  --timing-cooldown     pause between timing trials in ms (default 1000)
 
 scan:
-  --scan-query
-  --scan-path
-  --scan-headers
-  --scan-body
-  --scan-type SCAN_TYPE
-                        Specify which type of scan to perform (Sniper, DualSniper, PitchFork, DualPitchFork,
-                        ClusterBomb, DualClusterBomb, BatteringRam, DualBatterinRam)
-  --sleep SLEEP, -s SLEEP
-                        Determines how long (ms) the scanner should sleep between each request during scan
-  --calibration-sleep CALIBRATION_SLEEP, -cs CALIBRATION_SLEEP
-                        Determines how long (ms) the scanner should sleep between each request while calibrating
-  --timeout TIMEOUT     Determines the timeout duration (s) for each request
-  --ignore-errors, -ie  Ignore errors if any errors occurs during calibration
+  --scan-query          fuzz query parameters
+  --scan-path           fuzz path segments
+  --scan-headers        fuzz headers
+  --scan-body           fuzz body fields
+  --scan-type           Sniper, DualSniper, PitchFork, DualPitchFork,
+                        ClusterBomb, DualClusterBomb, BatteringRam, DualBatteringRam
+  --sleep, -s           delay between scan requests (ms)
+  --calibration-sleep   delay between calibration requests (ms)
+  --timeout             request timeout (seconds)
+  --ignore-errors       ignore errors during calibration
 
 analyzer:
-  --no-analyze-all      Make analyzer skip analyzing the body if the content length is static
-  --num-calibrations NUM_CALIBRATIONS
-                        Specify how many requests should be sent during calibration
-  --num-verifications NUM_VERIFICATIONS
-                        Specify how many times an endpoint should be verified/re-tested
+  --max-recalibrations  max baseline retries per candidate before marking inconclusive
+  --no-analyze-all      skip body analysis if content length is static
+  --num-calibrations    number of calibration requests
+  --num-verifications   number of times to re-verify a finding
+  --max-baselines       max calibrated baselines in memory (0 = no limit)
 ```
+
+## Disclaimer
+
+Beta software for authorised security testing only. You are responsible for how you use it.
+
+## License
+
+MIT

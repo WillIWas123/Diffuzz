@@ -1,6 +1,9 @@
 import argparse, sys
+from . import __version__
+from urllib.parse import urlsplit, urlunsplit
 from threading import BoundedSemaphore
-from httpinsert import manual_request, raw_request, Headers
+from httpinsert.request import manual_request, raw_request
+from httpinsert import find_insertion_points, Headers, RequestsTransport
 import requests
 from http.cookiejar import DefaultCookiePolicy
 import logging
@@ -18,9 +21,9 @@ class ParseHeaders(argparse.Action):
         if values:
             for item in values:
                 split_items = item.split(":", 1)
-                key = split_items[0]
-                value = split_items[1].strip()
-                d[key] = value
+                key = split_items[0].strip()
+                value = split_items[1]
+                d.add(key, value.strip())
         setattr(namespace, self.dest, d)
 
 
@@ -28,6 +31,8 @@ VERBOSE_LEVEL = 15
 def verbose(self, message, *args, **kwargs):
     if self.isEnabledFor(VERBOSE_LEVEL):
         self._log(VERBOSE_LEVEL, message, args, **kwargs)
+
+
 class Options:
     """
     Adds multiple options for how the scanner should behave
@@ -60,6 +65,7 @@ class Options:
         console_handler = logging.StreamHandler(sys.stderr)
         formatter = logging.Formatter('[%(levelname)s] %(message)s')
         console_handler.setFormatter(formatter)
+        self.logger.handlers.clear()
         self.logger.addHandler(console_handler)
 
         # Shared, thread-safe sink for findings (stdout / file).
@@ -70,8 +76,6 @@ class Options:
             logger=self.logger,
         )
 
-
-
     def get_args(self):
         parser = argparse.ArgumentParser(
             prog="diffuzz",
@@ -81,6 +85,7 @@ class Options:
         target_parser_2 = target_parser.add_mutually_exclusive_group(required=True)
         target_parser_2.add_argument("--url", "-u")
         target_parser_2.add_argument("--request", "--req", "-r", help="Specify a file containing a raw request for scanning")
+        parser.add_argument("--version", action="version", version="Diffuzz " + __version__)
         parser.add_argument(
             "--wordlist",
             "-w",
@@ -100,6 +105,7 @@ class Options:
         )
         request_parser.add_argument("--verify", default=False, action="store_true", help="Verify SSL certificates")
         request_parser.add_argument("--disable-encoding", default=False, action="store_true",help="Disable default encoding of payloads")
+        request_parser.add_argument("--preserve-framing", action="store_true", help="Preserve explicit Content-Length/Transfer-Encoding for malformed framing tests")
         # Waiting for urllib3 to release http 2 support
         # request_parser.add_argument("--version", default="HTTP/2")
 
@@ -156,11 +162,14 @@ class Options:
         )
 
         scan_parser = parser.add_argument_group("scan")
+        scan_parser.add_argument("--timing", action="store_true", help="Also replay all jobs in an isolated serial timing phase")
+        scan_parser.add_argument("--timing-threshold", type=float, default=500.0, help="Minimum repeatable timing difference in milliseconds")
+        scan_parser.add_argument("--timing-cooldown", type=float, default=1000.0, help="Pause in milliseconds between timing trials")
         scan_parser.add_argument("--scan-query",default=False, action='store_true')
         scan_parser.add_argument("--scan-path",default=False,action='store_true')
         scan_parser.add_argument("--scan-headers",default=False,action='store_true')
         scan_parser.add_argument("--scan-body",default=False,action='store_true')
-        scan_parser.add_argument("--scan-type",default="DualSniper", help="Specify which type of scan to perform (Sniper, DualSniper, PitchFork, DualPitchFork,  ClusterBomb, DualClusterBomb, BatteringRam, DualBatterinRam)")
+        scan_parser.add_argument("--scan-type",default="DualSniper", help="Specify which type of scan to perform (Sniper, DualSniper, PitchFork, DualPitchFork,  ClusterBomb, DualClusterBomb, BatteringRam, DualBatteringRam)")
         scan_parser.add_argument(
             "--sleep",
             "-s",
@@ -175,7 +184,7 @@ class Options:
             type=int,
             help="Determines how long (ms) the scanner should sleep between each request while calibrating",
         )
-        scan_parser.add_argument("--timeout", type=int, default=8, help="Determines the timeout duration (s) for each request")
+        scan_parser.add_argument("--timeout", type=float, default=8.0, help="Determines the timeout duration (s) for each request")
         scan_parser.add_argument(
             "--ignore-errors",
             "-ie",
@@ -185,10 +194,12 @@ class Options:
         )
 
         analyzer_parser = parser.add_argument_group("analyzer")
+        analyzer_parser.add_argument("--max-recalibrations", type=int, default=3,
+                                     help="Maximum baseline retries per candidate before marking it inconclusive")
         analyzer_parser.add_argument(
             "--no-analyze-all",
-            action="store_false",
-            default=True,
+            action="store_true",
+            default=False,
             help="Make analyzer skip analyzing the body if the content length is static",
         )
         analyzer_parser.add_argument(
@@ -197,7 +208,30 @@ class Options:
         analyzer_parser.add_argument(
             "--num-verifications", type=int, default=3, help="Specify how many times an endpoint should be verified/re-tested"
         )
+        analyzer_parser.add_argument(
+            "--max-baselines",
+            type=int,
+            default=5000,
+            help=(
+                "How many calibrated baselines to keep in memory. One is held per set "
+                "of insertion points fuzzed together (so a Sniper over many params/headers "
+                "accumulates one each). Each generation retains one calibration round; "
+                "past the limit the least recently used are dropped, and "
+                "a dropped one that comes back costs a fresh round of calibration. 0 disables "
+                "eviction."
+            ),
+        )
         self.args = parser.parse_args()
+        for name in ("threads", "num_calibrations"):
+            if getattr(self.args, name) < 1:
+                parser.error(name.replace("_", "-") + " must be positive")
+        for name in ("num_verifications", "max_baselines", "max_recalibrations", "sleep", "calibration_sleep"):
+            if getattr(self.args, name) < 0:
+                parser.error(name.replace("_", "-") + " cannot be negative")
+        if self.args.timeout <= 0:
+            parser.error("timeout must be positive")
+        if getattr(self.args, "timing_threshold", 1) <= 0 or getattr(self.args, "timing_cooldown", 0) < 0:
+            parser.error("timing threshold must be positive and cooldown cannot be negative")
         self.set_args()
 
     def parse_request(self):
@@ -221,20 +255,27 @@ class Options:
         if self.args.request:
             self.req=self.parse_request()
         else:
-            scheme="http"
-            if self.args.https is True or (self.args.url and self.args.url.startswith("https")):
-                scheme="https"
-            host = self.args.url.split("/")[2]
-            path = "/"+"/".join(self.args.url.split("/")[3:]).split("?")[0]
-            query = ""
-            if "?" in self.args.url:
-                query = "?"+"?".join(self.args.url.split("?")[1:])
-            url = f"{scheme}://{host}{path}{query}"
-            self.req = manual_request(scheme,self.args.method,host,url,"HTTP/1.1",self.args.header,self.args.body.encode())
+            parts = urlsplit(self.args.url)
+            if parts.scheme not in ("http", "https") or not parts.hostname:
+                raise ValueError("--url must be an absolute HTTP or HTTPS URL")
+            scheme = "https" if self.args.https else parts.scheme
+            url = urlunsplit(parts._replace(scheme=scheme, path=parts.path or "/", fragment=""))
+            self.req = manual_request(scheme, self.args.method, parts.netloc, url, "HTTP/1.1",
+                                      self.args.header, self.args.body.encode())
+        if self.req is None:
+            raise ValueError("Raw request must contain a Host header")
+        self.req.framing = "preserve" if self.args.preserve_framing else "auto"
         if self.args.sni is not None:
             self.req.sni = self.args.sni
-        self.req.sessions=[]
-        for i in range(self.args.threads):
-            session = requests.Session()
+
+        # HTTPInsert owns the request's transport (and its session pool). Build a
+        # pool sized to the thread count and disable cookie storage so a Set-Cookie
+        # on one response can't leak state into later requests during the scan.
+        transport = RequestsTransport(
+            pool_size=self.args.threads,
+            verify=self.args.verify,
+            allow_redirects=self.args.allow_redirects,
+        )
+        for session in getattr(transport, "_sessions", []):
             session.cookies.set_policy(DefaultCookiePolicy(allowed_domains=[]))
-            self.req.sessions.append(session)
+        self.req.transport = transport

@@ -19,8 +19,6 @@ import sys
 import threading
 import time
 
-from httpinsert.insertion_points import remove_placeholders
-
 
 _RESET = "\033[0m"
 _BOLD = "\033[1m"
@@ -28,6 +26,10 @@ _COLORS = {
     "green": "\033[32m", "cyan": "\033[36m", "yellow": "\033[33m",
     "red": "\033[31m", "blue": "\033[34m", "magenta": "\033[35m", "grey": "\033[90m",
 }
+
+# The Manual location's FUZZ marker. Stripped from a reported target URL so a
+# finding never points at a literal "FUZZ" that was only ever a placeholder.
+_MARKER = "FUZZ"
 
 
 def _status_color(status_code):
@@ -52,22 +54,23 @@ def parse_headers(raw):
 
 
 def point_label(insertion_point):
-    """Compact, human-friendly identifier for an insertion point, e.g. 'Query/id'."""
+    """Compact, human-friendly identifier for an insertion point, e.g. 'query/id'."""
     try:
-        return f"{insertion_point.location}/{insertion_point.key}"
+        label = f"{insertion_point.location}/{insertion_point.key}"
+        if getattr(insertion_point, "index", 0):
+            label += f"[{insertion_point.index}]"
+        return label
     except Exception:
         return str(insertion_point)
 
 
 def _clean_url(options):
-    """Best-effort target URL with FUZZ placeholders stripped, for reference."""
+    """Best-effort target URL, with any leftover FUZZ markers stripped."""
     try:
-        return remove_placeholders(str(options.req.url))
+        url = str(options.req.url)
+        return url.replace(_MARKER, "") if _MARKER in url else url
     except Exception:
-        try:
-            return str(options.req.url)
-        except Exception:
-            return None
+        return None
 
 
 def response_fields(resp, response_time, error):
@@ -165,7 +168,10 @@ class Reporter:
         if self.fmt == "json":
             self._write(json.dumps(result, sort_keys=False))
         elif self.fmt == "payloads":
-            self._write("\t".join(result.get("payloads", [])))
+            payloads = list(result.get("payloads", []))
+            if result.get("dual") and result.get("payloads2"):
+                payloads = payloads + list(result["payloads2"])
+            self._write("\t".join(payloads))
         else:
             self._write(self._format_pretty(result))
 
@@ -179,6 +185,9 @@ class Reporter:
 
         payloads = r.get("payloads", [])
         pay_str = self._c("  ".join(repr(p) for p in payloads), bold=True)
+        if r.get("dual") and r.get("payloads2"):
+            p2 = self._c("  ".join(repr(p) for p in r["payloads2"]), bold=True)
+            pay_str = f"{pay_str} {self._c('vs', 'grey')} {p2}"
 
         extras = []
         if r.get("content_length") is not None:
@@ -209,11 +218,11 @@ class Reporter:
             head += f"\n        {self._c(label, 'grey')} {change_str}"
         return head
 
-    def summary(self):
+    def summary(self, failed=0, inconclusive=0, stopped=False):
         elapsed = time.time() - self._start
-        msg = f"Scan complete: {self._count} finding(s) in {elapsed:.1f}s"
+        msg = f"Scan {'incomplete' if failed or inconclusive or stopped else 'complete'}: {self._count} finding(s), {failed} failed, {inconclusive} inconclusive in {elapsed:.1f}s"
         if self.logger:
-            self.logger.info(msg)
+            (self.logger.error if failed or inconclusive or stopped else self.logger.info)(msg)
         else:
             sys.stderr.write(msg + "\n")
 

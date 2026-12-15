@@ -7,3 +7,7 @@ from .dual_pitch_fork import DualPitchFork
 from .cluster_bomb import ClusterBomb
 from .dual_cluster_bomb import DualClusterBomb
 
+__all__ = [
+    "Sniper", "DualSniper", "BatteringRam", "DualBatteringRam",
+    "PitchFork", "DualPitchFork", "ClusterBomb", "DualClusterBomb",
+]
